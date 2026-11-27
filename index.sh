@@ -5,7 +5,7 @@
 
 set -Eeuo pipefail
 IFS=$'\n\t'
-VERSION="2.1.0"
+MAKEPTERO_VERSION="2.1.0"
 PANEL_DIR="/var/www/pterodactyl"
 WINGS_DIR="/etc/pterodactyl"
 STATE_FILE="/etc/makeptero.conf"
@@ -36,7 +36,7 @@ cat <<'EOF'
 |_|  |_|\__,_|_|\_\___|_|    \__\___|_|  \___/_/   \_\
                  FRESH VPS INSTALLER
 EOF
-printf "MakePtero %s | Panel + Wings + Cloudflare Tunnel\n\n" "$VERSION"
+printf "MakePtero %s | Panel + Wings + Cloudflare Tunnel\n\n" "$MAKEPTERO_VERSION"
 }
 
 require_root() {
@@ -510,8 +510,9 @@ main_install() {
 
     banner
     cat <<'EOF'
-This installer is for a NEW, EMPTY Ubuntu 24.04 KVM VPS or dedicated server.
-It installs the stable Pterodactyl 1.x Panel, Docker, Wings binary and Cloudflare Tunnel.
+This installer is for a NEW, EMPTY Ubuntu 24.04 host.
+KVM/dedicated hosts are supported. LXC is conditionally allowed only after its preflight checks pass.
+It installs the stable Pterodactyl 1.x Panel, Docker (reused when already healthy), Wings binary and Cloudflare Tunnel (reused when already active).
 It does NOT erase disks, but it will install services and configure Nginx/MariaDB.
 EOF
     printf "\n"
@@ -582,7 +583,7 @@ status_mode() {
 
 usage() {
 cat <<EOF
-MakePtero ${VERSION}
+MakePtero ${MAKEPTERO_VERSION}
 
 Usage:
   bash <(curl -fsSL https://makeptero.vercel.app)                 Fresh install
