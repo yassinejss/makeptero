@@ -107,13 +107,13 @@ check_fresh_vps() {
     if systemctl list-unit-files --type=service 2>/dev/null | grep -Eq '^(wings|pteroq)\.service'; then
         die "A Pterodactyl Wings/queue service already exists."
     fi
+    [[ ! -e "$STATE_FILE" ]] || die "$STATE_FILE already exists. Use the recovery options or inspect it before attempting a fresh install."
     if command -v mariadb >/dev/null 2>&1 && systemctl is-active --quiet mariadb; then
-        if mariadb -NBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='panel'" 2>/dev/null | grep -qx "panel"; then
-            die "A database named 'panel' already exists. Refusing to reuse or overwrite it."
-        fi
-        local existing_user_count
-        existing_user_count="$(mariadb -NBe "SELECT COUNT(*) FROM mysql.user WHERE User='pterodactyl' AND Host='127.0.0.1'" 2>/dev/null || echo 0)"
-        [[ "$existing_user_count" =~ ^[0-9]+$ ]] || die "Could not safely inspect existing MariaDB accounts."
+        local existing_panel_db existing_user_count
+        existing_panel_db="$(mariadb -NBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='panel'" 2>/dev/null)" || die "Could not inspect MariaDB safely. Check root socket authentication before installing."
+        [[ "$existing_panel_db" != "panel" ]] || die "A database named 'panel' already exists. Refusing to reuse or overwrite it."
+        existing_user_count="$(mariadb -NBe "SELECT COUNT(*) FROM mysql.user WHERE User='pterodactyl' AND Host='127.0.0.1'" 2>/dev/null)" || die "Could not inspect MariaDB accounts safely."
+        [[ "$existing_user_count" =~ ^[0-9]+$ ]] || die "MariaDB returned an unexpected account count."
         (( existing_user_count == 0 )) || die "The MariaDB account pterodactyl@127.0.0.1 already exists. Inspect the existing database before installing."
     fi
     if systemctl is-active --quiet cloudflared; then
@@ -130,7 +130,7 @@ valid_host() {
 
 apt_install_base() {
     export DEBIAN_FRONTEND=noninteractive
-    log "Updating Ubuntu package indexes and security updates..."
+    log "Refreshing Ubuntu package indexes and installing required packages..."
     apt-get update
     apt-get install -y ca-certificates curl gnupg openssl tar unzip git jq lsb-release \
         nginx mariadb-server redis-server \
@@ -144,7 +144,14 @@ apt_install_base() {
 install_composer() {
     if ! command -v composer >/dev/null 2>&1; then
         log "Installing Composer 2..."
+        local expected_sig actual_sig
+        expected_sig="$(curl -fsSL https://composer.github.io/installer.sig)"
         curl -fsSL https://getcomposer.org/installer -o /tmp/composer-setup.php
+        actual_sig="$(php -r "echo hash_file('sha384', '/tmp/composer-setup.php');")"
+        if [[ ! "$expected_sig" =~ ^[a-f0-9]{96}$ || "$actual_sig" != "$expected_sig" ]]; then
+            rm -f /tmp/composer-setup.php
+            die "Composer installer signature verification failed. No Composer installer was executed."
+        fi
         php /tmp/composer-setup.php --install-dir=/usr/local/bin --filename=composer
         rm -f /tmp/composer-setup.php
     fi
