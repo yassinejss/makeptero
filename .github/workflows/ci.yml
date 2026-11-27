@@ -1,0 +1,37 @@
+name: Shell validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check Bash syntax
+        run: bash -n index.sh
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+
+      - name: Run ShellCheck errors
+        run: shellcheck --severity=error index.sh
+
+      - name: Check help output
+        run: |
+          bash index.sh --help > /tmp/makeptero-help.txt
+          grep -q -- '--docker-test' /tmp/makeptero-help.txt
+          grep -q -- '--configure-wings' /tmp/makeptero-help.txt
+
+      - name: Smoke-test numbered menu
+        run: printf '0\n' | sudo bash index.sh
