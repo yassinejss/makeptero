@@ -444,7 +444,8 @@ get_wings_api_ssl() {
     awk '
         /^api:[[:space:]]*$/ { in_api=1; next }
         in_api && /^[^[:space:]]/ { exit }
-        in_api && /^[[:space:]]+enabled:[[:space:]]*(true|false)/ {
+        in_api && /^  ssl:[[:space:]]*$/ { in_ssl=1; next }
+        in_ssl && /^    enabled:[[:space:]]*(true|false)/ {
             print $2
             exit
         }
@@ -492,15 +493,36 @@ configure_wings_mode() {
 
     log "Configuring Wings against $PANEL_URL..."
     cd "$WINGS_DIR"
+    # Stop an existing daemon only after validating the replacement token and
+    # keeping a protected backup. Restore that backup automatically on failure.
+    if [[ -n "$backup_file" ]]; then
+        systemctl stop wings 2>/dev/null || true
+        rm -f "$WINGS_DIR/config.yml"
+    fi
+
     if /usr/local/bin/wings configure --panel-url "$PANEL_URL" --token "$token" --node "$node_id"; then
         unset token
     else
         local rc=$?
         unset token
-        die "Wings configuration failed (exit $rc). Check the Panel URL, Node ID, and newly generated auto-deploy token. Existing backup, if any, is preserved."
+        if [[ -n "$backup_file" && -s "$backup_file" ]]; then
+            cp -a "$backup_file" "$WINGS_DIR/config.yml"
+            chown root:root "$WINGS_DIR/config.yml"
+            chmod 600 "$WINGS_DIR/config.yml"
+            systemctl start wings 2>/dev/null || true
+        fi
+        die "Wings configuration failed (exit $rc). The previous config was restored when a backup existed. Check the Panel URL, Node ID, and newly generated auto-deploy token."
     fi
 
-    [[ -s "$WINGS_DIR/config.yml" ]] || die "Wings did not create config.yml. Use the Node Configuration tab and inspect the installation log."
+    if [[ ! -s "$WINGS_DIR/config.yml" ]]; then
+        if [[ -n "$backup_file" && -s "$backup_file" ]]; then
+            cp -a "$backup_file" "$WINGS_DIR/config.yml"
+            chown root:root "$WINGS_DIR/config.yml"
+            chmod 600 "$WINGS_DIR/config.yml"
+            systemctl start wings 2>/dev/null || true
+        fi
+        die "Wings did not create config.yml. The previous config was restored when a backup existed."
+    fi
     chown root:root "$WINGS_DIR/config.yml"
     chmod 600 "$WINGS_DIR/config.yml"
 
