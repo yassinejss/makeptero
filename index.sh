@@ -5,7 +5,7 @@
 
 set -Eeuo pipefail
 IFS=$'\n\t'
-VERSION="2.0.0"
+VERSION="2.1.0"
 PANEL_DIR="/var/www/pterodactyl"
 WINGS_DIR="/etc/pterodactyl"
 STATE_FILE="/etc/makeptero.conf"
@@ -64,16 +64,23 @@ check_os() {
 }
 
 check_virtualization() {
-    [[ ! -e /.dockerenv && ! -e /run/.containerenv ]] || die "Container environment detected. MakePtero requires a real VPS/VM with systemd and Docker support."
+    [[ ! -e /.dockerenv && ! -e /run/.containerenv ]] || die "Nested Docker/Podman container detected."
     local virt
     virt="$(systemd-detect-virt 2>/dev/null || echo unknown)"
     case "$virt" in
-        lxc|openvz|docker|podman|container|wsl)
-            die "Unsupported virtualization detected: $virt. Use KVM/QEMU, VMware, Hyper-V, or bare metal."
+        lxc)
+            log "LXC detected. Verifying required nested-container features..."
+            [[ "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)" == "cgroup2fs" ]] || die "LXC requires cgroup v2."
+            command -v keyctl >/dev/null 2>&1 || die "LXC requires keyutils/keyctl."
+            keyctl show >/dev/null 2>&1 || die "LXC keyctl access is unavailable. Ask the provider to enable keyctl."
+            command -v docker >/dev/null 2>&1 || die "Docker must already be installed and working before installing in LXC."
+            docker info >/dev/null 2>&1 || die "Docker daemon is not usable inside this LXC."
+            ok "LXC checks passed. Wings still requires an actual startup and node-heartbeat test."
             ;;
-        *)
-            ok "Virtualization: $virt"
+        openvz|docker|podman|container|wsl)
+            die "Unsupported virtualization: $virt. Only verified LXC is conditionally allowed."
             ;;
+        *) ok "Virtualization: $virt" ;;
     esac
 }
 
@@ -87,17 +94,22 @@ check_capacity() {
 }
 
 check_fresh_vps() {
-    [[ ! -e "$PANEL_DIR" ]] || die "$PANEL_DIR already exists. This installer is fresh-install-only and will not overwrite it."
-    [[ ! -e "$WINGS_DIR" ]] || die "$WINGS_DIR already exists. Existing Wings configuration detected; refusing to continue."
+    [[ ! -e "$PANEL_DIR" ]] || die "$PANEL_DIR already exists. Fresh install only."
+    [[ ! -e "$WINGS_DIR" ]] || die "$WINGS_DIR already exists. Existing Wings configuration detected."
     [[ ! -e /etc/systemd/system/wings.service ]] || die "A Wings service already exists."
     [[ ! -e /etc/systemd/system/pteroq.service ]] || die "A Pterodactyl queue service already exists."
     if compgen -G "/etc/nginx/sites-enabled/*" >/dev/null; then
         local enabled
         enabled="$(find /etc/nginx/sites-enabled -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null || true)"
-        [[ -z "$enabled" || "$enabled" == "default" ]] || die "Nginx already has enabled sites ($enabled). Use a clean VPS so this installer cannot replace an existing website."
+        [[ -z "$enabled" || "$enabled" == "default" ]] || die "Nginx already has enabled sites ($enabled)."
     fi
-    if systemctl list-unit-files --type=service 2>/dev/null | grep -Eq '^(wings|pteroq|cloudflared)\.service'; then
-        die "A Pterodactyl/Cloudflare service already exists. This is not a fresh host."
+    if systemctl list-unit-files --type=service 2>/dev/null | grep -Eq '^(wings|pteroq)\.service'; then
+        die "A Pterodactyl Wings/queue service already exists."
+    fi
+    if systemctl is-active --quiet cloudflared; then
+        ok "Existing Cloudflare Tunnel detected; it will be preserved and reused."
+    elif systemctl list-unit-files --type=service 2>/dev/null | grep -q '^cloudflared\.service'; then
+        die "A cloudflared service exists but is not active. Fix it first; installer will not overwrite it."
     fi
 }
 
@@ -131,6 +143,10 @@ install_composer() {
 }
 
 install_docker() {
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        ok "Existing Docker daemon is healthy; reusing it without replacing packages."
+        return
+    fi
     log "Installing Docker Engine from Docker's official Ubuntu repository..."
     install -m 0755 -d /etc/apt/keyrings
     curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
@@ -151,6 +167,10 @@ EOF
 }
 
 install_cloudflared() {
+    if command -v cloudflared >/dev/null 2>&1; then
+        ok "Existing cloudflared binary found; reusing it."
+        return
+    fi
     log "Installing cloudflared from Cloudflare's official APT repository..."
     install -d -m 0755 /usr/share/keyrings
     curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg \
@@ -325,7 +345,12 @@ EOF
 }
 
 install_tunnel() {
-    local token="$1"
+    local token="${1:-}"
+    if systemctl is-active --quiet cloudflared; then
+        ok "Existing Cloudflare Tunnel is active; preserving its service and token."
+        return
+    fi
+    [[ -n "$token" ]] || die "No active Cloudflare Tunnel exists and no token was supplied."
     log "Registering the Cloudflare Tunnel service..."
     cloudflared service install "$token"
     chmod 600 /etc/systemd/system/cloudflared.service 2>/dev/null || true
@@ -490,7 +515,7 @@ It installs the stable Pterodactyl 1.x Panel, Docker, Wings binary and Cloudflar
 It does NOT erase disks, but it will install services and configure Nginx/MariaDB.
 EOF
     printf "\n"
-    local confirm panel_host node_host tunnel_token db_pass
+    local confirm panel_host node_host tunnel_token="" db_pass
     read -r -p "Type INSTALL-FRESH to confirm this is a new empty VPS: " confirm
     [[ "$confirm" == "INSTALL-FRESH" ]] || die "Confirmation did not match. Nothing was installed."
 
@@ -500,10 +525,14 @@ EOF
     valid_host "$node_host" || die "Invalid node hostname. Enter a full hostname such as node1.example.com."
     [[ "$panel_host" != "$node_host" ]] || die "Panel and Node hostnames must be different."
 
-    printf "\nCreate a Cloudflare Tunnel in the dashboard first, then paste its connector token below.\n"
-    read -r -s -p "Cloudflare Tunnel token (input hidden): " tunnel_token
-    printf "\n"
-    [[ -n "$tunnel_token" ]] || die "Cloudflare Tunnel token cannot be empty."
+    if systemctl is-active --quiet cloudflared; then
+        ok "Active Cloudflare Tunnel detected; reusing it without requesting or changing its token."
+    else
+        printf "\nCreate a Cloudflare Tunnel in the dashboard first, then paste its connector token below.\n"
+        read -r -s -p "Cloudflare Tunnel token (input hidden): " tunnel_token
+        printf "\n"
+        [[ -n "$tunnel_token" ]] || die "Cloudflare Tunnel token cannot be empty."
+    fi
 
     mkdir -p "$(dirname "$LOG_FILE")"
     touch "$LOG_FILE"
@@ -563,8 +592,9 @@ Usage:
 Safety:
   - Fresh install only; refuses existing Panel/Wings installations.
   - Ubuntu 24.04 LTS only in this release.
-  - Requires root, systemd, KVM/VMware/Hyper-V or bare metal.
-  - Refuses Docker/LXC/OpenVZ/WSL/Codespaces containers.
+  - Requires root, systemd, Ubuntu 24.04 and a supported Docker environment.
+  - LXC is conditionally allowed only when cgroup v2, keyctl and Docker checks pass.
+  - Refuses OpenVZ, nested Docker/Podman containers and WSL.
 EOF
 }
 
