@@ -180,10 +180,10 @@ check_docker_networking() {
     docker info >/dev/null 2>&1 || die "Docker daemon is not responding."
     command -v curl >/dev/null 2>&1 || die "curl is required for the Docker network test."
 
-    local test_name="makeptero-netcheck-$" test_port="" code="000" attempt
+    local test_name="makeptero-netcheck-$(date +%s)-$RANDOM" test_port="" code="000" attempt
     for attempt in 1 2 3 4 5; do
         test_port="$(shuf -i 24000-45000 -n 1)"
-        if ! ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]\${test_port}$"; then
+        if ! ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]$test_port$"; then
             break
         fi
         test_port=""
@@ -191,13 +191,13 @@ check_docker_networking() {
     [[ -n "$test_port" ]] || die "Could not find a free temporary port for the Docker test."
 
     log "Testing Docker bridge networking and published ports with a temporary nginx container..."
-    if ! docker run -d --name "$test_name" -p "127.0.0.1:\${test_port}:80" nginx:alpine >/dev/null; then
+    if ! docker run -d --name "$test_name" -p "127.0.0.1:$test_port:80" nginx:alpine >/dev/null; then
         docker rm -f "$test_name" >/dev/null 2>&1 || true
         die "Docker could not start the temporary test container. Check LXC nesting, cgroups, bridge networking and provider firewall."
     fi
 
     for attempt in $(seq 1 20); do
-        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:\${test_port}/" 2>/dev/null || true)"
+        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$test_port/" 2>/dev/null || true)"
         [[ "$code" == "200" ]] && break
         sleep 1
     done
