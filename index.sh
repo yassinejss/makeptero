@@ -57,6 +57,7 @@ require_systemd() {
 check_os() {
     [[ -r /etc/os-release ]] || die "Cannot identify Linux distribution."
     # shellcheck disable=SC1091
+    local ID VERSION_ID VERSION_CODENAME PRETTY_NAME
     source /etc/os-release
     [[ "${ID:-}" == "ubuntu" && "${VERSION_ID:-}" == "24.04" ]] || die "This release currently supports Ubuntu 24.04 LTS only. Detected: ${PRETTY_NAME:-unknown}. Install a fresh Ubuntu 24.04 VPS."
     [[ "$(dpkg --print-architecture)" == "amd64" || "$(dpkg --print-architecture)" == "arm64" ]] || die "Only amd64 and arm64 are supported."
