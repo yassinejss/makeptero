@@ -5,7 +5,7 @@
 
 set -Eeuo pipefail
 IFS=$'\n\t'
-MAKEPTERO_VERSION="2.1.1"
+MAKEPTERO_VERSION="2.2.0"
 PANEL_DIR="/var/www/pterodactyl"
 WINGS_DIR="/etc/pterodactyl"
 STATE_FILE="/etc/makeptero.conf"
@@ -34,7 +34,7 @@ cat <<'EOF'
 | |\/| |/ _` | |/ / _ \ |_) | __/ _ \ '__/ _ \ / _ \
 | |  | | (_| |   <  __/  __/| ||  __/ | |  __// ___ \
 |_|  |_|\__,_|_|\_\___|_|    \__\___|_|  \___/_/   \_\
-                 FRESH VPS INSTALLER
+                 PTERODACTYL INSTALL & MANAGEMENT
 EOF
 printf "MakePtero %s | Panel + Wings + Cloudflare Tunnel\n\n" "$MAKEPTERO_VERSION"
 }
@@ -107,6 +107,15 @@ check_fresh_vps() {
     if systemctl list-unit-files --type=service 2>/dev/null | grep -Eq '^(wings|pteroq)\.service'; then
         die "A Pterodactyl Wings/queue service already exists."
     fi
+    if command -v mariadb >/dev/null 2>&1 && systemctl is-active --quiet mariadb; then
+        if mariadb -NBe "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME='panel'" 2>/dev/null | grep -qx "panel"; then
+            die "A database named 'panel' already exists. Refusing to reuse or overwrite it."
+        fi
+        local existing_user_count
+        existing_user_count="$(mariadb -NBe "SELECT COUNT(*) FROM mysql.user WHERE User='pterodactyl' AND Host='127.0.0.1'" 2>/dev/null || echo 0)"
+        [[ "$existing_user_count" =~ ^[0-9]+$ ]] || die "Could not safely inspect existing MariaDB accounts."
+        (( existing_user_count == 0 )) || die "The MariaDB account pterodactyl@127.0.0.1 already exists. Inspect the existing database before installing."
+    fi
     if systemctl is-active --quiet cloudflared; then
         ok "Existing Cloudflare Tunnel detected; it will be preserved and reused."
     elif systemctl list-unit-files --type=service 2>/dev/null | grep -q '^cloudflared\.service'; then
@@ -123,7 +132,6 @@ apt_install_base() {
     export DEBIAN_FRONTEND=noninteractive
     log "Updating Ubuntu package indexes and security updates..."
     apt-get update
-    apt-get upgrade -y
     apt-get install -y ca-certificates curl gnupg openssl tar unzip git jq lsb-release \
         nginx mariadb-server redis-server \
         php8.3 php8.3-cli php8.3-common php8.3-gd php8.3-mysql php8.3-mbstring \
@@ -167,6 +175,38 @@ EOF
     ok "Docker Engine installed and running"
 }
 
+check_docker_networking() {
+    command -v docker >/dev/null 2>&1 || die "Docker is not installed."
+    docker info >/dev/null 2>&1 || die "Docker daemon is not responding."
+    command -v curl >/dev/null 2>&1 || die "curl is required for the Docker network test."
+
+    local test_name="makeptero-netcheck-$" test_port="" code="000" attempt
+    for attempt in 1 2 3 4 5; do
+        test_port="$(shuf -i 24000-45000 -n 1)"
+        if ! ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]\${test_port}$"; then
+            break
+        fi
+        test_port=""
+    done
+    [[ -n "$test_port" ]] || die "Could not find a free temporary port for the Docker test."
+
+    log "Testing Docker bridge networking and published ports with a temporary nginx container..."
+    if ! docker run -d --name "$test_name" -p "127.0.0.1:\${test_port}:80" nginx:alpine >/dev/null; then
+        docker rm -f "$test_name" >/dev/null 2>&1 || true
+        die "Docker could not start the temporary test container. Check LXC nesting, cgroups, bridge networking and provider firewall."
+    fi
+
+    for attempt in $(seq 1 20); do
+        code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:\${test_port}/" 2>/dev/null || true)"
+        [[ "$code" == "200" ]] && break
+        sleep 1
+    done
+    docker rm -f "$test_name" >/dev/null 2>&1 || true
+
+    [[ "$code" == "200" ]] || die "Docker container started but host port publishing did not return HTTP 200. Wings/game server networking is not verified."
+    ok "Docker bridge and host port publishing test passed (temporary container removed)."
+}
+
 install_cloudflared() {
     if command -v cloudflared >/dev/null 2>&1; then
         ok "Existing cloudflared binary found; reusing it."
@@ -190,7 +230,6 @@ install_wings_binary() {
         aarch64|arm64) arch="arm64" ;;
         *) die "Unsupported CPU architecture for Wings: $(uname -m)" ;;
     esac
-    install -d -m 0755 "$WINGS_DIR"
     curl -fL --retry 3 --retry-delay 2 \
         -o /usr/local/bin/wings \
         "https://github.com/pterodactyl/wings/releases/latest/download/wings_linux_${arch}"
@@ -254,6 +293,7 @@ SQL
 
     chown -R www-data:www-data "$PANEL_DIR"
     chmod -R 755 "$PANEL_DIR/storage" "$PANEL_DIR/bootstrap/cache"
+    chmod 640 "$PANEL_DIR/.env"
 
     log "Creating the first Panel administrator account..."
     printf "\nEnter the administrator details when prompted by Pterodactyl.\n"
@@ -261,6 +301,7 @@ SQL
 
     # Keep all runtime-generated files owned by the web server.
     chown -R www-data:www-data "$PANEL_DIR"
+    chmod 640 "$PANEL_DIR/.env"
     ok "Pterodactyl Panel files, database, migrations and admin account are ready"
 }
 
@@ -326,6 +367,8 @@ configure_queue_and_cron() {
 Description=Pterodactyl Queue Worker
 After=redis-server.service
 Wants=redis-server.service
+StartLimitIntervalSec=180
+StartLimitBurst=30
 
 [Service]
 User=www-data
@@ -333,8 +376,6 @@ Group=www-data
 WorkingDirectory=/var/www/pterodactyl
 Restart=always
 ExecStart=/usr/bin/php /var/www/pterodactyl/artisan queue:work --queue=high,standard,low --sleep=3 --tries=3
-StartLimitIntervalSec=180
-StartLimitBurst=30
 RestartSec=5s
 
 [Install]
@@ -380,6 +421,7 @@ save_state() {
 PANEL_URL='https://${panel_host}'
 PANEL_HOST='${panel_host}'
 NODE_HOST='${node_host}'
+WINGS_API_PORT='443'
 EOF
     chmod 600 "$STATE_FILE"
 }
@@ -448,7 +490,7 @@ ${GREEN}============================================================${RESET}
 Panel URL:       https://${panel_host}
 Node hostname:   ${node_host}
 Panel origin:    http://localhost:80
-Wings origin:    http://localhost:8080
+Wings origin:    http://localhost:443 (HTTP behind Cloudflare)
 Wings SFTP:      TCP 2022 (direct connection; not through Tunnel)
 Game ports:      Direct public IP / DNS-only records (not through Tunnel)
 
@@ -459,7 +501,7 @@ NEXT STEPS IN CLOUDFLARE
    Service:  http://localhost:80
 3. Add a second Published Application route:
    Hostname: ${node_host}
-   Service:  http://localhost:8080
+   Service:  http://localhost:443
 4. Wait until the connector status is Healthy.
 5. Open https://${panel_host} and sign in with the admin account you just created.
 
@@ -557,6 +599,7 @@ EOF
     apt_install_base
     install_composer
     install_docker
+    check_docker_networking
     install_cloudflared
     install_wings_binary
     install_panel "$panel_host" "$db_pass"
