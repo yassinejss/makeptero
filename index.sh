@@ -5,7 +5,7 @@
 
 set -Eeuo pipefail
 IFS=$'\n\t'
-MAKEPTERO_VERSION="2.1.0"
+MAKEPTERO_VERSION="2.1.1"
 PANEL_DIR="/var/www/pterodactyl"
 WINGS_DIR="/etc/pterodactyl"
 STATE_FILE="/etc/makeptero.conf"
@@ -267,6 +267,7 @@ SQL
 configure_nginx() {
     local panel_host="$1"
     log "Configuring Nginx for the Cloudflare Tunnel origin (HTTP localhost:80)..."
+    install -d -m 0755 /etc/nginx/sites-available /etc/nginx/sites-enabled
     rm -f /etc/nginx/sites-enabled/default
     cat > /etc/nginx/sites-available/pterodactyl.conf <<EOF
 server {
@@ -307,8 +308,10 @@ server {
         deny all;
     }
 }
-        ln -sfn /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
+EOF
+    ln -sfn /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
     nginx -t
+    systemctl enable --now nginx
     systemctl reload nginx
     cd "$PANEL_DIR"
     php artisan config:clear
@@ -567,6 +570,28 @@ EOF
     print_next_steps "$panel_host" "$node_host"
 }
 
+resume_install_mode() {
+    require_root
+    require_systemd
+    [[ -s "$STATE_FILE" ]] || die "MakePtero state file is missing; cannot safely resume."
+    [[ -f "$PANEL_DIR/artisan" && -f "$PANEL_DIR/.env" ]] || die "Panel files are incomplete. Do not use --resume; inspect the install log first."
+    local PANEL_URL PANEL_HOST NODE_HOST
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+    valid_host "${PANEL_HOST:-}" || die "Saved Panel hostname is missing or invalid."
+    valid_host "${NODE_HOST:-}" || die "Saved Node hostname is missing or invalid."
+    [[ "${PANEL_URL:-}" == "https://${PANEL_HOST}" ]] || die "Saved Panel URL does not match the saved hostname."
+    grep -q '^APP_KEY=base64:' "$PANEL_DIR/.env" || die "Panel APP_KEY is missing. The Panel install may not have completed."
+    for unit in mariadb redis-server php8.3-fpm docker cloudflared; do
+        systemctl is-active --quiet "$unit" || die "Required service $unit is not active. Fix it before resuming."
+    done
+    [[ -x /usr/local/bin/wings ]] || die "Wings binary is missing; the previous installation did not reach the Wings download step."
+    log "Resuming after Panel installation. Database migrations and administrator creation will NOT be repeated."
+    configure_nginx "$PANEL_HOST"
+    configure_queue_and_cron
+    install_tunnel ""
+    print_next_steps "$PANEL_HOST" "$NODE_HOST"
+}
 status_mode() {
     require_root
     local units=(nginx php8.3-fpm mariadb redis-server pteroq docker cloudflared wings)
@@ -587,6 +612,7 @@ MakePtero ${MAKEPTERO_VERSION}
 
 Usage:
   bash <(curl -fsSL https://makeptero.vercel.app)                 Fresh install
+  bash <(curl -fsSL https://makeptero.vercel.app) --resume
   bash <(curl -fsSL https://makeptero.vercel.app) --configure-wings
   bash <(curl -fsSL https://makeptero.vercel.app) --status
 
@@ -601,6 +627,7 @@ EOF
 
 case "${1:-install}" in
     install) main_install ;;
+    --resume) resume_install_mode ;;
     --configure-wings) configure_wings_mode ;;
     --status) status_mode ;;
     --help|-h) usage ;;
