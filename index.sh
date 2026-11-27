@@ -426,34 +426,99 @@ EOF
     chmod 600 "$STATE_FILE"
 }
 
+get_wings_api_port() {
+    [[ -s "$WINGS_DIR/config.yml" ]] || return 1
+    awk '
+        /^api:[[:space:]]*$/ { in_api=1; next }
+        in_api && /^[^[:space:]]/ { exit }
+        in_api && /^[[:space:]]+port:[[:space:]]*[0-9]+/ {
+            sub(/^[[:space:]]+port:[[:space:]]*/, "")
+            print
+            exit
+        }
+    ' "$WINGS_DIR/config.yml"
+}
+
+get_wings_api_ssl() {
+    [[ -s "$WINGS_DIR/config.yml" ]] || return 1
+    awk '
+        /^api:[[:space:]]*$/ { in_api=1; next }
+        in_api && /^[^[:space:]]/ { exit }
+        in_api && /^[[:space:]]+enabled:[[:space:]]*(true|false)/ {
+            print $2
+            exit
+        }
+    ' "$WINGS_DIR/config.yml"
+}
+
 configure_wings_mode() {
     require_root
     require_systemd
     [[ -x /usr/local/bin/wings ]] || die "Wings is not installed. Run the main installer first."
-    [[ -x "$(command -v docker || true)" ]] || die "Docker is not installed."
-    [[ -f "$STATE_FILE" ]] || die "MakePtero state file is missing. Run the main installer first."
+    command -v docker >/dev/null 2>&1 || die "Docker is not installed."
+    docker info >/dev/null 2>&1 || die "Docker daemon is not healthy."
+    [[ -s "$STATE_FILE" ]] || die "MakePtero state file is missing. Run the main installer first."
+
+    local PANEL_URL="" PANEL_HOST="" NODE_HOST="" WINGS_API_PORT="443" DB_NAME="" DB_USER="" DB_PASSWORD=""
     # shellcheck disable=SC1090
     source "$STATE_FILE"
-    [[ ! -e "$WINGS_DIR/config.yml" ]] || die "$WINGS_DIR/config.yml already exists. Refusing to overwrite it."
-    local node_id token
+    valid_host "$PANEL_HOST" || die "Saved Panel hostname is missing or invalid."
+    valid_host "$NODE_HOST" || die "Saved Node hostname is missing or invalid."
+    [[ "$PANEL_URL" == "https://$PANEL_HOST" ]] || die "Saved Panel URL does not match the saved hostname."
+
+    install -d -m 0755 "$WINGS_DIR"
+    local backup_stamp backup_file node_id token confirm api_port api_ssl scheme code
+    if [[ -s "$WINGS_DIR/config.yml" ]]; then
+        warn "An existing Wings configuration was found."
+        read -r -p "Back it up and replace it with a newly generated Node config? Type RECONFIGURE-WINGS: " confirm
+        [[ "$confirm" == "RECONFIGURE-WINGS" ]] || die "Reconfiguration cancelled. Existing Wings config was not changed."
+        backup_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+        install -d -m 0700 "$BACKUP_DIR/wings"
+        backup_file="$BACKUP_DIR/wings/config.yml.$backup_stamp"
+        cp -a "$WINGS_DIR/config.yml" "$backup_file"
+        chmod 600 "$backup_file"
+        ok "Existing Wings config backed up to $backup_file"
+    fi
+
     read -r -p "Node ID from Admin > Nodes (for example 1): " node_id
-    [[ "$node_id" =~ ^[0-9]+$ ]] || die "Node ID must be a number."
+    [[ "$node_id" =~ ^[1-9][0-9]*$ ]] || die "Node ID must be a positive number."
     read -r -s -p "Paste the node auto-deploy token (input hidden): " token
     printf "\n"
     [[ -n "$token" ]] || die "Token cannot be empty."
+    [[ "$token" == ptla_* ]] || {
+        unset token
+        die "This does not look like a Pterodactyl Application token (expected ptla_...). Use the Node auto-deploy token, not your password or a client token."
+    }
 
-    log "Configuring Wings against ${PANEL_URL}..."
+    log "Configuring Wings against $PANEL_URL..."
     cd "$WINGS_DIR"
-    /usr/local/bin/wings configure --panel-url "$PANEL_URL" --token "$token" --node "$node_id"
-    unset token
+    if /usr/local/bin/wings configure --panel-url "$PANEL_URL" --token "$token" --node "$node_id"; then
+        unset token
+    else
+        local rc=$?
+        unset token
+        die "Wings configuration failed (exit $rc). Check the Panel URL, Node ID, and newly generated auto-deploy token. Existing backup, if any, is preserved."
+    fi
 
-    [[ -s "$WINGS_DIR/config.yml" ]] || die "Wings did not create config.yml. Copy the configuration file from the Node's Configuration tab and investigate."
+    [[ -s "$WINGS_DIR/config.yml" ]] || die "Wings did not create config.yml. Use the Node Configuration tab and inspect the installation log."
+    chown root:root "$WINGS_DIR/config.yml"
+    chmod 600 "$WINGS_DIR/config.yml"
+
+    backup_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    if [[ -f /etc/systemd/system/wings.service ]]; then
+        install -d -m 0700 "$BACKUP_DIR/wings"
+        cp -a /etc/systemd/system/wings.service "$BACKUP_DIR/wings/wings.service.$backup_stamp"
+        chmod 600 "$BACKUP_DIR/wings/wings.service.$backup_stamp"
+    fi
+
     cat > /etc/systemd/system/wings.service <<'EOF'
 [Unit]
 Description=Pterodactyl Wings Daemon
 After=docker.service
 Requires=docker.service
 PartOf=docker.service
+StartLimitIntervalSec=180
+StartLimitBurst=30
 
 [Service]
 User=root
@@ -461,22 +526,34 @@ WorkingDirectory=/etc/pterodactyl
 LimitNOFILE=4096
 ExecStart=/usr/local/bin/wings
 Restart=on-failure
-StartLimitIntervalSec=180
-StartLimitBurst=30
 RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    systemctl enable --now docker wings
-    sleep 2
-    if systemctl is-active --quiet wings; then
-        ok "Wings is active. Refresh Admin > Nodes and check the node heartbeat."
-    else
+    systemctl enable wings
+    systemctl restart wings
+    sleep 3
+
+    if ! systemctl is-active --quiet wings; then
         journalctl -u wings -n 60 --no-pager
-        die "Wings failed to start. See the log above."
+        die "Wings failed to start. Review the Wings log before retrying."
     fi
+
+    api_port="$(get_wings_api_port || true)"
+    [[ "$api_port" =~ ^[0-9]{1,5}$ ]] && (( api_port >= 1 && api_port <= 65535 )) || die "Could not read a valid api.port from config.yml."
+    api_ssl="$(get_wings_api_ssl || true)"
+    if [[ "$api_ssl" == "true" ]]; then scheme="https"; else scheme="http"; fi
+    code="$(curl -k -sS -o /dev/null -w '%{http_code}' --max-time 6 "$scheme://127.0.0.1:$api_port/" 2>/dev/null || true)"
+    [[ "$code" != "000" ]] || die "Wings service is active but its local API port $api_port did not respond. Check journalctl -u wings."
+    ok "Wings is active and its local API answered HTTP $code on port $api_port."
+    if [[ "$api_port" != "$WINGS_API_PORT" ]]; then
+        warn "Wings listens on port $api_port. The Cloudflare Node route and Panel Node Daemon Port must match this value."
+    else
+        log "Cloudflare Node origin should be http://localhost:$api_port (Behind Proxy enabled)."
+    fi
+    log "Refresh Admin > Nodes and check the node heartbeat."
 }
 
 print_next_steps() {
@@ -637,42 +714,161 @@ resume_install_mode() {
 }
 status_mode() {
     require_root
-    local units=(nginx php8.3-fpm mariadb redis-server pteroq docker cloudflared wings)
-    printf "%-18s %s\n" "SERVICE" "STATUS"
-    for unit in "${units[@]}"; do
-        printf "%-18s %s\n" "$unit" "$(systemctl is-active "$unit" 2>/dev/null || echo missing)"
+    local unit load state
+    printf "\n%-18s %s\n" "SERVICE" "STATUS"
+    printf "%-18s %s\n" "------------------" "----------"
+    for unit in nginx php8.3-fpm mariadb redis-server pteroq docker cloudflared wings; do
+        load="$(systemctl show "$unit" -p LoadState --value 2>/dev/null || true)"
+        if [[ "$load" != "loaded" ]]; then
+            state="missing"
+        else
+            state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+            [[ -n "$state" ]] || state="unknown"
+        fi
+        printf "%-18s %s\n" "$unit" "$state"
     done
-    if [[ -f "$STATE_FILE" ]]; then
+
+    if [[ -s "$STATE_FILE" ]]; then
+        local PANEL_URL="" PANEL_HOST="" NODE_HOST="" WINGS_API_PORT="443" DB_NAME="" DB_USER="" DB_PASSWORD=""
         # shellcheck disable=SC1090
         source "$STATE_FILE"
-        printf "\nPanel URL: %s\nNode hostname: %s\n" "${PANEL_URL:-not saved}" "${NODE_HOST:-not saved}"
+        printf "\nPanel URL: %s\nNode hostname: %s\n" "$PANEL_URL" "$NODE_HOST"
+        if systemctl is-active --quiet nginx; then
+            local panel_code
+            panel_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 -H "Host: $PANEL_HOST" http://127.0.0.1/ 2>/dev/null || true)"
+            printf "Panel local HTTP: %s\n" "$panel_code"
+        fi
+        if [[ -s "$WINGS_DIR/config.yml" ]]; then
+            local api_port="" api_ssl="" scheme wings_code public_code
+            api_port="$(get_wings_api_port || true)"
+            api_ssl="$(get_wings_api_ssl || true)"
+            if [[ "$api_ssl" == "true" ]]; then scheme="https"; else scheme="http"; fi
+            if [[ "$api_port" =~ ^[0-9]{1,5}$ ]]; then
+                wings_code="$(curl -k -sS -o /dev/null -w '%{http_code}' --max-time 6 "$scheme://127.0.0.1:$api_port/" 2>/dev/null || true)"
+                printf "Wings local API (%s): %s\n" "$api_port" "$wings_code"
+            fi
+            public_code="$(curl -k -sS -o /dev/null -w '%{http_code}' --max-time 10 "https://$NODE_HOST/" 2>/dev/null || true)"
+            printf "Node public HTTPS: %s\n" "$public_code"
+        fi
+    else
+        printf "\nMakePtero state file: not found\n"
     fi
+}
+
+doctor_mode() {
+    require_root
+    printf "\n===== MAKEPTERO HEALTH CHECK =====\n"
+    status_mode
+    printf "\n===== DOCKER DETAILS =====\n"
+    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        docker info --format 'Docker version: {{.ServerVersion}} | Storage: {{.Driver}} | Cgroups: {{.CgroupVersion}}' 2>/dev/null || true
+    else
+        warn "Docker is not responding."
+    fi
+    printf "\nHTTP 401 from the Wings root URL can be normal; it proves the API answered but requires authentication.\n"
+    printf "A red Node heartbeat still needs the matching Node FQDN, Daemon Port, proxy setting, and Tunnel route.\n"
+}
+
+docker_test_mode() {
+    require_root
+    check_docker_networking
+}
+
+logs_mode() {
+    require_root
+    local choice unit
+    while true; do
+        printf "\n===== LOG VIEWER =====\n"
+        printf "1) Nginx\n2) Wings\n3) Cloudflare Tunnel\n4) Panel Queue Worker\n5) PHP-FPM\n6) MariaDB\n0) Back\n"
+        read -r -p "Select a service: " choice
+        case "$choice" in
+            1) unit=nginx ;;
+            2) unit=wings ;;
+            3) unit=cloudflared ;;
+            4) unit=pteroq ;;
+            5) unit=php8.3-fpm ;;
+            6) unit=mariadb ;;
+            0) return 0 ;;
+            *) warn "Choose a number from 0 to 6."; continue ;;
+        esac
+        journalctl -u "$unit" -n 60 --no-pager || true
+    done
+}
+
+pause_menu() {
+    local unused
+    read -r -p "Press Enter to return to the main menu..." unused || true
+}
+
+main_menu() {
+    require_root
+    local choice
+    while true; do
+        printf "\n"
+        banner
+        printf "============================================================\n"
+        printf "                         MAIN MENU\n"
+        printf "============================================================\n"
+        printf "  1) Fresh install Panel + Wings prerequisites\n"
+        printf "  2) Resume an interrupted Panel setup\n"
+        printf "  3) Configure / reconfigure Wings (creates a protected backup)\n"
+        printf "  4) Health check and diagnostics\n"
+        printf "  5) Test Docker bridge and port publishing\n"
+        printf "  6) View service logs\n"
+        printf "  7) Help and command reference\n"
+        printf "  0) Exit\n\n"
+        read -r -p "Select an option [0-7]: " choice
+        case "$choice" in
+            1) main_install; pause_menu ;;
+            2) resume_install_mode; pause_menu ;;
+            3) configure_wings_mode; pause_menu ;;
+            4) doctor_mode; pause_menu ;;
+            5) docker_test_mode; pause_menu ;;
+            6) logs_mode ;;
+            7) usage; pause_menu ;;
+            0) printf "Goodbye.\n"; return 0 ;;
+            *) warn "Invalid selection. Enter a number from 0 to 7."; sleep 1 ;;
+        esac
+    done
 }
 
 usage() {
 cat <<EOF
-MakePtero ${MAKEPTERO_VERSION}
+MakePtero $MAKEPTERO_VERSION
 
 Usage:
-  bash <(curl -fsSL https://makeptero.vercel.app)                 Fresh install
+  bash <(curl -fsSL https://makeptero.vercel.app)                 Open numbered menu
+  bash <(curl -fsSL https://makeptero.vercel.app) --install       Fresh install only
   bash <(curl -fsSL https://makeptero.vercel.app) --resume
   bash <(curl -fsSL https://makeptero.vercel.app) --configure-wings
   bash <(curl -fsSL https://makeptero.vercel.app) --status
+  bash <(curl -fsSL https://makeptero.vercel.app) --doctor
+  bash <(curl -fsSL https://makeptero.vercel.app) --docker-test
+  bash <(curl -fsSL https://makeptero.vercel.app) --logs
+
+Menu:
+  1 Install | 2 Resume | 3 Configure Wings | 4 Diagnostics
+  5 Docker test | 6 Logs | 7 Help | 0 Exit
 
 Safety:
-  - Fresh install only; refuses existing Panel/Wings installations.
+  - Fresh install refuses existing Panel/Wings directories and conflicting database objects.
   - Ubuntu 24.04 LTS only in this release.
-  - Requires root, systemd, Ubuntu 24.04 and a supported Docker environment.
-  - LXC is conditionally allowed only when cgroup v2, keyctl and Docker checks pass.
-  - Refuses OpenVZ, nested Docker/Podman containers and WSL.
+  - LXC is conditionally allowed after cgroup v2, keyctl, Docker and port-publishing checks.
+  - Existing active Cloudflare Tunnel services are reused without replacing their service or token.
+  - Wings config and Panel .env are stored with restrictive permissions.
+  - A successful HTTP 401 from the Wings root endpoint is a normal unauthenticated response.
 EOF
 }
 
-case "${1:-install}" in
-    install) main_install ;;
+case "${1:-menu}" in
+    menu|--menu) main_menu ;;
+    install|--install) main_install ;;
     --resume) resume_install_mode ;;
     --configure-wings) configure_wings_mode ;;
     --status) status_mode ;;
+    --doctor) doctor_mode ;;
+    --docker-test) docker_test_mode ;;
+    --logs) logs_mode ;;
     --help|-h) usage ;;
     *) usage; exit 2 ;;
 esac
