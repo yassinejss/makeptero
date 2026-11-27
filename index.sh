@@ -285,15 +285,15 @@ server {
     error_log  /var/log/nginx/pterodactyl-error.log;
 
     location / {
-        try_files \\$uri \\$uri/ /index.php?\\$query_string;
+        try_files \$uri \$uri/ /index.php?\$query_string;
     }
 
-    location ~ \\.php$ {
-        fastcgi_split_path_info ^(.+\\.php)(/.+)$;
+    location ~ \.php\$ {
+        fastcgi_split_path_info ^(.+\.php)(/.+)\$;
         fastcgi_pass unix:/run/php/php8.3-fpm.sock;
         fastcgi_index index.php;
         include fastcgi_params;
-        fastcgi_param SCRIPT_FILENAME \\$document_root\\$fastcgi_script_name;
+        fastcgi_param SCRIPT_FILENAME \$document_root\$fastcgi_script_name;
         fastcgi_param HTTP_PROXY "";
         fastcgi_intercept_errors off;
         fastcgi_buffer_size 16k;
@@ -303,12 +303,11 @@ server {
         fastcgi_read_timeout 300;
     }
 
-    location ~ /\\.ht {
+    location ~ /\.ht {
         deny all;
     }
 }
-EOF
-    ln -sfn /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
+        ln -sfn /etc/nginx/sites-available/pterodactyl.conf /etc/nginx/sites-enabled/pterodactyl.conf
     nginx -t
     systemctl reload nginx
     cd "$PANEL_DIR"
@@ -543,6 +542,14 @@ EOF
 
     db_pass="$(openssl rand -hex 24)"
     save_state "$panel_host" "$node_host"
+    # Persist credentials before installation steps so an interrupted setup can be recovered.
+    umask 077
+    cat >> "$STATE_FILE" <<EOF
+DB_NAME='panel'
+DB_USER='pterodactyl'
+DB_PASSWORD='${db_pass}'
+EOF
+    chmod 600 "$STATE_FILE"
 
     apt_install_base
     install_composer
@@ -555,14 +562,6 @@ EOF
     install_tunnel "$tunnel_token"
     unset tunnel_token
 
-    # Save DB credentials outside the public web root, readable only by root.
-    umask 077
-    cat >> "$STATE_FILE" <<EOF
-DB_NAME='panel'
-DB_USER='pterodactyl'
-DB_PASSWORD='${db_pass}'
-EOF
-    chmod 600 "$STATE_FILE"
     unset db_pass
 
     print_next_steps "$panel_host" "$node_host"
