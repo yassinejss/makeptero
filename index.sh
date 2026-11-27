@@ -274,6 +274,7 @@ SQL
     cd "$PANEL_DIR"
 
     cp .env.example .env
+    chmod 600 .env
     set_env APP_ENV production
     set_env APP_DEBUG false
     set_env APP_URL "https://${panel_host}"
